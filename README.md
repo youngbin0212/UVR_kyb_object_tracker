@@ -71,9 +71,8 @@ MSBuild.exe Build/hololens2_wiseui.sln -restore /p:Configuration=Release /p:Plat
 ## 사용
 
 1. init_server, sam3_server, fp_server_gxr 세 개 실행
-2. hl2ss 단독 앱 끄기 (따로 설치한 경우만. 켜져 있으면 카메라 충돌)
-3. 앱 실행 → 가운데 박스에 물체 맞추고 핀치
-4. 초기 pose 받으면 추적 시작
+2. 앱 실행 → 가운데 박스에 물체 맞추고 핀치
+3. 초기 pose 받으면 추적 시작
 
 ## 물체 바꾸기
 
