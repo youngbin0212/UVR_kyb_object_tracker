@@ -44,9 +44,21 @@ MSBuild.exe Build/hololens2_wiseui.sln -restore /p:Configuration=Release /p:Plat
 ## 사용
 
 1. 서버 3개 실행 (터미널 3개)
-   - init_server (윈도우, `server/`) : `HL2_HOST`(HoloLens IP), `HL2SS_VIEWER`(hl2ss\viewer 경로), `OBJ_TEXT="tissue box"` 환경변수 설정 후 `python init_server.py`
-   - sam3_server (WSL, sam3 루트) : `python sam3_server.py`
-   - fp_server_gxr (FoundationPose 컨테이너, FoundationPose 루트) : `python fp_server_gxr.py --mesh my_data/tissue_box/textured_meshes/tissue_box_hl2c.obj`
+
+   ```powershell
+   # init_server (윈도우, server/) : HL2_HOST(HoloLens IP), HL2SS_VIEWER(hl2ss\viewer 경로), OBJ_TEXT="tissue box" 환경변수 설정 후
+   python init_server.py
+   ```
+
+   ```bash
+   # sam3_server (WSL, sam3 루트)
+   python sam3_server.py
+   ```
+
+   ```bash
+   # fp_server_gxr (FoundationPose 컨테이너, FoundationPose 루트)
+   python fp_server_gxr.py --mesh my_data/tissue_box/textured_meshes/tissue_box_hl2c.obj
+   ```
 
 2. HoloLens 에서 hololens2_wiseui 앱 실행 → 가운데 박스에 물체 맞추고 핀치
 3. 초기 pose 받으면 추적 시작
