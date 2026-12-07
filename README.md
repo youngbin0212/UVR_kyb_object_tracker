@@ -20,38 +20,11 @@ HoloLens 2 물체 6DoF 추적.
 - FoundationPose e3d597b, SAM3 f66a251, hl2ss fcc4e84
 - SAM3 체크포인트 `sam3.1_multiplex.pt` (Hugging Face 승인 후 다운로드)
 
-## 서버 실행
-
-배치
+## 서버 준비
 
 - `server/sam3_server.py` → sam3 루트에 복사
 - `server/fp_server_gxr.py` → FoundationPose 루트에 복사 (patch 적용, 컨테이너에 `pip install pyzmq`)
 - `mesh/tissue_box/textured_meshes/` → `FoundationPose/my_data/tissue_box/textured_meshes/` 로 복사
-
-```powershell
-# 윈도우
-conda activate my_base
-$env:HL2SS_VIEWER = "<hl2ss 경로>\viewer"
-$env:HL2_HOST = "<HoloLens IP>"
-$env:OBJ_TEXT = "tissue box"
-cd server
-python init_server.py
-```
-
-```bash
-# WSL
-conda activate sam3
-cd <sam3 경로>
-python sam3_server.py
-```
-
-```bash
-# WSL → docker
-docker start <container>
-docker exec -it <container> bash
-cd <FoundationPose 경로>
-python fp_server_gxr.py --mesh my_data/tissue_box/textured_meshes/tissue_box_hl2c.obj
-```
 
 ## 클라이언트 빌드
 
@@ -70,7 +43,34 @@ MSBuild.exe Build/hololens2_wiseui.sln -restore /p:Configuration=Release /p:Plat
 
 ## 사용
 
-1. init_server, sam3_server, fp_server_gxr 세 개 실행
+1. init_server, sam3_server, fp_server_gxr 세 개 실행 (터미널 3개)
+
+   ```powershell
+   # init_server (윈도우)
+   conda activate my_base
+   $env:HL2SS_VIEWER = "<hl2ss 경로>\viewer"
+   $env:HL2_HOST = "<HoloLens IP>"
+   $env:OBJ_TEXT = "tissue box"
+   cd server
+   python init_server.py
+   ```
+
+   ```bash
+   # sam3_server (WSL)
+   source ~/miniconda3/etc/profile.d/conda.sh
+   conda activate sam3
+   cd <sam3 경로>
+   python sam3_server.py
+   ```
+
+   ```bash
+   # fp_server_gxr (WSL → docker)
+   docker start <container>
+   docker exec -it <container> bash
+   cd <FoundationPose 경로>
+   python fp_server_gxr.py --mesh my_data/tissue_box/textured_meshes/tissue_box_hl2c.obj
+   ```
+
 2. HoloLens 에서 hololens2_wiseui 앱 실행 → 가운데 박스에 물체 맞추고 핀치
 3. 초기 pose 받으면 추적 시작
 
