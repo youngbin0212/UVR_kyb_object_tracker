@@ -1,554 +1,94 @@
-# UVR_kyb_object_tracker — On-device 3D Object Tracking (HoloLens 2)
+# UVR_kyb_object_tracker
 
-HoloLens 2에서 **RGB 기반 3D 객체 추적(SRT3D)** 을 온디바이스로 수행하는 Unity(UWP/IL2CPP) 앱과,
-초기 pose 를 잡는 PC 서버를 한 저장소에 담았다.
-초기 pose는 PC의 **FoundationPose**(depth+mask)로 잡고, 그 이후 프레임은 디바이스에서 **SRT3D**
-(region-based edge tracking)로 RGB만으로 추적한다. 등록 대상 영역은 헤드셋에서 직접 지정한다.
+HoloLens 2 물체 6DoF 추적.
+매 프레임 추적은 기기 안에서 SRT3D(RGB)가 하고, PC 서버는 처음 초기 pose 잡을 때만 쓴다 (SAM3 마스크 → FoundationPose).
+2026-09-18 각티슈 데모에 쓴 클라이언트/서버 그대로.
 
-> 상태: 연구/프로토타입. 추적·등록은 동작하며, latency(=PhotoCapture 캡처 경로)와 텍스처 렌더는 진행 중.
+## 폴더
 
----
+- `client/` : Unity 프로젝트 (UWP, ARM64). `client/native/srt3d_uwp/` 에 srt3d_uwp.dll 소스와 빌드 스크립트
+- `server/` : 초기화 서버
+  - `init_server.py`, `hl2_capture.py` : 윈도우 conda, HTTP 8002 (기기가 여기로 요청)
+  - `sam3_server.py` : WSL conda, ZMQ 5556
+  - `fp_server_gxr.py` : FoundationPose 도커 컨테이너, HTTP 8000
+  - `patches/foundationpose.patch`, `config/dependencies.lock.yaml` (upstream 커밋), `requirements.txt`
+- `mesh/tissue_box/` : 각티슈 텍스처 메쉬 (FoundationPose용)
 
-## 이 저장소에 무엇이 있고 무엇이 없나
+## 환경
 
-| | 경로 | 내용 |
-|---|---|---|
-| ✅ **포함** | `client/` | **HoloLens 클라이언트** — Unity(UWP/IL2CPP) 프로젝트 전체 |
-| ✅ **포함** | `client/native/srt3d_uwp/` | SRT3D 네이티브 플러그인 **소스와 빌드 스크립트** |
-| ✅ **포함** | `server/` | **PC 서버** — `init_server.py`, `hl2_capture.py`, `sam3_server.py`, `fp_server_gxr.py`, FoundationPose 패치, upstream 버전 기록 |
-| ✅ **포함** | `mesh/tissue_box/` | 각티슈 텍스처 mesh (FoundationPose 용) 와 제작 소스 |
-| ❌ **미포함** | — | **Microsoft SDK DLL 2개** — 독점 EULA 라 재배포 불가 ([복원 절차](#microsoft-sdk-dll-복원-선택), 빌드에 필수는 아님) |
+- Unity 2022.3.62f3, Visual Studio 2022 (UWP, ARM64), HoloLens 2 (Research Mode)
+- FoundationPose e3d597b, SAM3 f66a251, hl2ss fcc4e84
+- SAM3 체크포인트 `sam3.1_multiplex.pt` (Hugging Face에서 승인 후 다운로드)
 
-> **2026-09-18 각티슈 데모를 실제로 돌린 클라이언트·서버 조합 그대로다.**
-> 등록(초기 pose 추정)은 서버가, 매 프레임 추적은 기기가 하므로 둘 다 있어야 실행된다.
-> 실행 절차는 아래 「PC 서버 실행」 참고.
->
-> 출처: `client/` = [wiseui-hl2-client](https://github.com/youngbin0212/wiseui-hl2-client) `9767b09`,
-> `server/`·`mesh/` = [wiseui-hl2-tracking](https://github.com/youngbin0212/wiseui-hl2-tracking) `f656ae1` 의
-> `server_init/`·`mesh_tissue_box/`. 내부 설계 메모(`docs/superpowers/`)는 옮기지 않았다.
+## 서버 실행
 
----
+먼저 배치:
 
-## 아키텍처
-
-```mermaid
-flowchart TB
-    subgraph HL["HoloLens 2 — client/"]
-        direction TB
-        T["Srt3dTracker.cs<br/>등록 UI · 추적 루프 · 렌더"]
-        N["Srt3dNative.cs<br/>P/Invoke 바인딩"]
-        D["srt3d_uwp.dll<br/>SRT3D 코어 · UWP ARM64"]
-        T --> N --> D
-    end
-
-    subgraph PC["PC 서버 — server/"]
-        direction TB
-        C["hl2_capture.py<br/>PV 640x360 + depth + K grab"]
-        I["init_server.py<br/>HTTP :8002"]
-        S["sam3_server.py<br/>ZMQ :5556<br/>세그멘테이션"]
-        F["fp_server_gxr.py<br/>HTTP :8000<br/>FoundationPose"]
-        C --> I
-        I -->|"text / box 프롬프트"| S
-        S -->|"mask"| I
-        I -->|"/register · /register_with_box"| F
-        F -->|"ob_in_cam"| I
-    end
-
-    T -->|"POST /init · /init_box"| I
-    I -->|"초기 pose (pose16)"| T
-    T -.->|"hl2ss PV+depth 스트림"| C
-```
-
-> **핵심:** FoundationPose 와 SRT3D 가 **같은 PV 카메라를 기준으로 pose 를 다룬다.**
-> 그래서 서버가 준 초기 pose 를 디바이스가 그대로 받아 쓴다 — **재투영도 좌표 변환도 없다.**
-
-### 실행 흐름
-
-1. **hl2ss(PV+depth) 스트림 ON** — PC 가 기기에서 프레임을 가져갈 수 있게 연다.
-2. **등록** — 화면에서 대상 영역(box)을 지정하면 서버가 초기 pose 를 회신한다.
-3. **hl2ss OFF → PhotoCapture(PV, RGB) ON** — PV 카메라는 배타 점유라 둘을 동시에 못 쓴다.
-4. **매 프레임 `srt3d_track_rgb()`** → mesh 오버레이 렌더.
-
-### 역할 분담
-
-- **초기 pose**: FoundationPose 가 depth+mask 로 `ob_in_cam`(OpenCV) 6DoF pose 산출.
-- **추적**: SRT3D 는 RGB-only. 매 프레임 mesh 를 내부 K 로 투영해 객체 윤곽과 맞춰 pose 갱신.
-- **렌더 좌표**: Unity 는 `world = cam2world · S · M`
-  (S = 180° about X, OpenCV↔Unity 카메라 규약 차이).
-
----
-
-## 저장소 구조 (핵심만)
-
-이 README 에서 `Assets/`, `native/`, `docs/`, `Packages/`, `ProjectSettings/` 로 시작하는 경로는 모두 `client/` 아래다
-(예: `Assets/...` = `client/Assets/...`). `server/`, `mesh/` 는 저장소 루트 기준이다.
-
-| 경로 | 설명 |
-|---|---|
-| `Assets/Scripts/Srt3dTracker.cs` | 메인 — 등록 UI + 추적 + 렌더 + 진단 HUD |
-| `Assets/Scripts/Srt3dNative.cs` | `srt3d_uwp.dll` P/Invoke 바인딩 |
-| `Assets/Plugins/WSA/ARM64/srt3d_uwp.dll` | SRT3D 네이티브 코어 (UWP ARM64) |
-| `Assets/Editor/BuildScript.cs` | UWP export 자동화 (`Build > Export UWP (ARM64)`) |
-| `Assets/StreamingAssets/srt3d/` | 추적 대상 mesh 와 SRT3D 뷰포인트 모델 — 아래 표 참조 |
-| `Assets/Scripts/hl2ss/` | hl2ss 스트리밍 부트스트랩 |
-| **`native/srt3d_uwp/`** | **`srt3d_uwp.dll` 의 소스와 빌드 스크립트** — [빌드 절차](client/native/srt3d_uwp/README.md) |
-| `docs/SRT3D_INTERFACE.md` | 네이티브 인터페이스 명세 (아래 「문서 읽는 법」 참고) |
-| **`server/`** | PC 서버 파일 4개 + `requirements.txt` + `patches/` + `config/dependencies.lock.yaml` |
-| **`mesh/tissue_box/textured_meshes/`** | 각티슈 텍스처 mesh (`tissue_box_hl2c.obj` + `.mtl` + `atlas.png` + `.obj.meta`), `source_rectified/` = 제작 소스 |
-
-### `StreamingAssets/srt3d/` — `.meta` 가 두 의미로 겹친다
-
-이 폴더에는 `.meta` 로 끝나는 파일이 여러 개인데 **서로 다른 것**이다.
-Unity 는 `.meta` 를 자기 에셋 메타데이터로 가로채므로, SRT3D 의 템플릿은
-`.bytes` 를 덧붙여 배포하고 런타임에 이름을 바꿔 복사한다
-(`docs/SRT3D_INTERFACE.md` §4.6).
-
-들어 있는 물체는 두 개다. 앱이 현재 추적하는 것은 **`tissue_box_hl2c`(각티슈, 꼭짓점 8개 직육면체)** 이고,
-`joke_book_hl2c`(책, 스캔 mesh 26.6K verts)는 이전 물체다. 물체마다 아래 4개 파일이 한 묶음이다.
-
-| 파일 | 정체 |
-|---|---|
-| `<X>.obj` | 추적/렌더용 mesh |
-| `<X>.obj.meta` | **Unity 임포터 메타** — Unity 가 생성·관리 |
-| `<X>.obj.meta.bytes` | **SRT3D 뷰포인트 모델** — 진짜 템플릿 (약 15.7 MB) |
-| `<X>.obj.meta.bytes.meta` | **Unity 임포터 메타** (위 `.bytes` 파일에 대한) |
-
-런타임 동작: `Srt3dTracker` 가 `…obj.meta.bytes` 를 `persistentDataPath` 에
-**`…obj.meta` 로 이름을 바꿔** 복사한다. 네이티브는 mesh 경로에 `".meta"` 를 붙여
-템플릿을 찾으므로(`srt3d_uwp.cpp`), 두 파일은 `<X>.obj` / `<X>.obj.meta` 쌍이어야 한다.
-
-> 파일명이 대상 물체(`tissue_box_hl2c`)를 그대로 드러낸다. 서버 쪽
-> FoundationPose `--mesh` 인자와 같은 이름이라 어느 물체인지 헷갈리지 않는다.
-
-### 네이티브 플러그인은 재빌드할 수 있다
-
-`Assets/Plugins/WSA/ARM64/srt3d_uwp.dll` 은 **사전 빌드되어 포함**돼 있어 바로 쓸 수 있지만,
-`native/srt3d_uwp/` 에 전체 소스와 빌드 스크립트가 있으므로 **소스에서 재빌드할 수 있다.**
-
-- 빌드 절차: [`native/srt3d_uwp/README.md`](client/native/srt3d_uwp/README.md)
-- 원본 대비 수정 내역: [`native/srt3d_uwp/MODIFICATIONS.md`](client/native/srt3d_uwp/MODIFICATIONS.md)
-
-사전 준비물은 **OpenCV 4.11.0 의 UWP ARM64 정적 빌드 하나뿐**이다
-(Eigen 은 CMake FetchContent 가 자동 처리, tiny_obj_loader 는 편입돼 있음).
-
-> 2026-08-03 검증: 위 절차로 빌드한 DLL 이 저장소의 기존 DLL 과
-> 크기·export 심볼·import·아키텍처가 모두 일치함을 확인했다.
-
-### Microsoft SDK DLL 복원 (선택)
-
-아래 두 DLL 은 **Microsoft 독점 EULA 라 재배포할 수 없어 저장소에 포함하지 않는다.**
-해당 EULA 는 소프트웨어를 "share, publish, distribute, or lend" 하는 것을 금지하고
-사용 범위를 개발·테스트로 한정한다.
-
-| NuGet 패키지 | 버전 | 배치 위치 |
-|---|---|---|
-| `Microsoft.MixedReality.EyeTracking` | 1.0.2 | `Assets/Plugins/WSA/ARM64/Microsoft.MixedReality.EyeTracking.dll` |
-| `Microsoft.MixedReality.SceneUnderstanding` | 1.0.14 | `Assets/Plugins/WSA/ARM64/Microsoft.MixedReality.SceneUnderstanding.dll` |
-
-> ℹ️ **현재 구성에서는 없어도 빌드된다.** 정적 분석으로 확인한 근거:
-> - C# 소스에 직접 호출이 없다
-> - `MRTK.WSU.asmdef` 의 `precompiledReferences` 가 비어 있다
-> - SceneUnderstanding 코드는 `com.microsoft.mixedreality.sceneunderstanding` 패키지가
->   있을 때만 컴파일되는데(`SCENE_UNDERSTANDING_PRESENT`), `Packages/manifest.json` 에 없다
-> - MRTK 2.8.3 은 `Microsoft.MixedReality.EyeTracking` 을 참조하지 않는다
->   (MRTK 자체 `EyeGazeProvider`/OpenXR 을 쓴다. 이 DLL 은 별개의 Extended Eye Tracking SDK 다)
->
-> **필수가 아니라, 원래 프로젝트에 있던 상태를 재현하려는 경우에만** 아래를 따르면 된다.
-
-**복원 절차**
-
-1. NuGet 에서 패키지를 받는다 (`nuget install <패키지명> -Version <버전>`,
-   또는 <https://www.nuget.org/packages/Microsoft.MixedReality.EyeTracking> 에서 `.nupkg` 직접 다운로드 후 압축 해제)
-2. 패키지 안의 **ARM64 / UWP 용** `.dll` 을 위 표의 경로에 복사한다
-3. Unity Inspector 에서 각 DLL 을 선택하고 플랫폼을 설정한다:
-   - `Any Platform` **해제**
-   - `Windows Store Apps` **체크** → `CPU: ARM64`, `SDK: UWP`, `Scripting Backend: Il2Cpp`
-   - `Editor` 해제
-
-`.meta` 도 저장소에 없으므로 Unity 가 새로 생성한다. (`.dll` 만 빼고 `.meta` 를 남기면
-존재하지 않는 파일을 가리키는 고아 참조가 되므로 둘 다 제외했다.)
-
----
-
-### 서버 컴포넌트
-
-PC 서버(`init_server.py`, `fp_server_gxr.py`, `hl2_capture.py`, `sam3_server.py`)는
-이 저장소의 `server/` 에 있다. 실행 절차는 아래 「PC 서버 실행」 절.
-
----
-
-## 문서 읽는 법
-
-[`docs/SRT3D_INTERFACE.md`](client/docs/SRT3D_INTERFACE.md) 는 1090행이다. 처음부터 읽지 말고
-필요한 절만 볼 것:
-
-| 하려는 일 | 볼 곳 |
-|---|---|
-| OpenCV 를 UWP ARM64 정적으로 빌드 | **§2.4** (+ [`native/srt3d_uwp/README.md`](client/native/srt3d_uwp/README.md)) |
-| 네이티브 함수 호출 / 인자 타입 | **§3~4** — C ABI 6함수, 마샬링, `pose16` 규약 |
-| pose 가 어긋나거나 뒤집힐 때 | **§5** — 좌표 규약. §5.4 증상별 판별표부터 볼 것 |
-| 온디바이스 제약이 궁금할 때 | **§7** — GL 제거, `.meta` 사전생성, 스레딩, 성능 |
-| 다른 트래커로 교체 | **§8** — 최소 계약 3함수 + 확인 항목 6가지 |
-| 원본 대비 무엇을 고쳤나 | [`native/srt3d_uwp/MODIFICATIONS.md`](client/native/srt3d_uwp/MODIFICATIONS.md) |
-
----
-
-## 테스트 환경
-
-검증된 조합이다. 다른 버전에서의 동작은 확인되지 않았다.
-
-### 클라이언트 / 네이티브 빌드
-
-| 항목 | 버전 |
-|---|---|
-| Unity | **2022.3.62f3** (`96770f904ca7`) — UWP/IL2CPP, ARM64 |
-| Visual Studio | **2022** v17 (MSVC 14.44.35207) + UWP 워크로드, ARM64 툴셋 |
-| Windows SDK | 10.0.26100.0 |
-| CMake | **4.2.0** |
-| OpenCV | **4.11.0** (`core`, `imgproc` 만 / WindowsStore ARM64 static) |
-| Eigen | **3.4.0** (FetchContent, `GIT_TAG 3.4.0`) |
-| 디바이스 | HoloLens 2 (Device Portal 활성 / 개발자 모드) |
-
-### 서버
-
-| 항목 | 버전 |
-|---|---|
-| GPU | **[TBD]** |
-| CUDA | **[TBD]** |
-| PyTorch | **[TBD]** |
-| OS / Python | **[TBD]** |
-
-> 서버 PC 사양은 아직 기록되지 않았다. 서버 쪽 upstream 커밋은
-> `server/config/dependencies.lock.yaml` 에 있다.
-
----
-
-## 빌드 & 배포
-
-Unity가 UWP VS 솔루션을 **export** 하고, MSBuild가 **Release/ARM64 msix**를 만든다.
-
-> ℹ️ 아래 `Build/` 경로와 msix 패키지명에 쓰이는 `hololens2_wiseui` 는 Unity
-> `productName`(`ProjectSettings/ProjectSettings.asset`) 에서 생성되는 이름이며,
-> **저장소 이름과 무관하다.** 앱 identity 가 바뀌면
-> 기기에서 기존 앱을 지우고 재설치해야 하므로 의도적으로 그대로 두었다.
-
-### 자동 (batchmode) — 에디터를 닫은 상태에서
-아래 명령과 `Build/` 경로는 `client/` 폴더 기준이다.
-```bash
-# 1) Unity export (스크립트 변경 시 도메인 리로드로 1회차가 비면 2회 실행 필요)
-"<UNITY_EDITOR_PATH>/2022.3.62f3/Editor/Unity.exe" -batchmode -quit \
-  -projectPath . -executeMethod BuildScript.BuildUWP -logFile Build/export.log
-
-# 2) MSBuild Release ARM64 → appx/msix
-MSBuild.exe Build/hololens2_wiseui.sln -restore \
-  /p:Configuration=Release /p:Platform=ARM64 \
-  /p:UapAppxPackageBuildMode=SideloadOnly /p:AppxBundle=Never /p:AppxPackageSigningEnabled=true
-```
-산출물: `Build/AppPackages/hololens2_wiseui/hololens2_wiseui_1.0.0.0_ARM64_Test/*.msix`
-
-> batchmode 주의: **스크립트를 방금 고쳤다면** 첫 배치 실행은 컴파일+도메인 리로드로
-> `-executeMethod`가 버려져 export가 비어 나올 수 있다. Unity 완전 종료 후 **한 번 더** 실행하면 된다.
-
-### 에디터에서
-`Build > Export UWP (ARM64)` 메뉴 → 생성된 `Build/hololens2_wiseui.sln`을 VS에서 Release/ARM64로 배포.
-
-### 배포
-- **Device Portal**: `http://<HL2-IP>` → Views ▸ Apps → 기존 앱 Uninstall → Deploy apps ▸ Local Storage
-  → `.msix` + `Dependencies/ARM64/Microsoft.VCLibs.ARM64.14.00.appx` → Install
-- **VS**: 솔루션 열고 Release/ARM64/Remote Machine → F5
-
----
-
-## 등록 방식 (`Srt3dTracker._initMode`)
-
-| 모드 | 동작 | 서버 |
-|---|---|---|
-| `TextCenter` | 객체를 중앙에 두고 SAM 텍스트(서버 `OBJ_TEXT`) 자동검출 | `GET /init` |
-| `CenterBox` *(기본)* | 화면 중앙 **정사각형 박스**에 객체 맞추고 **핀치 1회** | `POST /init_box` |
-| `CropPinch` | 두 모서리 air-tap 으로 박스 지정 | `POST /init_box` |
-| `DragDraw` | 두 번 핀치(탭)로 두 모서리 지정 | `POST /init_box` |
-
-핀치는 MRTK 손관절(엄지끝↔검지끝 거리, 히스테리시스)로 직접 감지 — 전역 포인터 클릭에 의존하지 않음.
-
----
-
-## HUD 진단 값
-
-- `fps` — 추적 프레임 처리율 (latency/버퍼링 정량화)
-- `PV cap {W}x{H}` / `srt {W}x{H}` — 실제 캡처 해상도 / SRT3D 입력 해상도
-- `ΔT / ΔR` — 프레임 간 pose 변화량 (물체 움직일 때 뛰어야 정상; ≈0이면 추적 미갱신)
-- `conf` — SRT3D 신뢰도
-- `obj t=(x,y,z)m` — 초기 FP pose의 객체 위치 (z가 양수·0.2~1.5m면 정상)
-- `[Srt3dTracker][DIAG]` 로그 — 지원 해상도 목록, 전체 K(fx,fy,cx,cy), kScale 등
-
----
-
-## 주요 튜닝 (`Srt3dTracker.cs` 상단 `[TUNE]`)
-
-- `_procMaxW` (기본 760) — 캡처 선택 목표 + SRT3D 입력 폭 상한. 초과 시 CPU downscale + K 동일비율 스케일.
-- `_initMode`, `_centerBoxW` — 등록 방식/박스 크기
-- `_serverBaseUrl` — PC init_server 주소. **Inspector 에 노출된 필드**다
-  (`Srt3dTracker` 컴포넌트 ▸ Server Base Url). 형식 `http://<SERVER_IP>:<PORT>`,
-  기본값 `http://127.0.0.1:8002`. `/init` 과 `/init_box` 경로는 여기서 파생된다
-- `_axisFlip` — OpenCV↔Unity 렌더 좌표
-
-해상도 처리: PhotoCapture가 4K를 고르면 SRT3D region matching이 과부하되어 추적이 멈추고 fps가
-바닥난다. 그래서 지원 목록 중 `_procMaxW`에 **가장 가까운** 해상도를 선택하고, BGRA→RGB 변환과
-축소를 **한 번의 strided 샘플로 융합**해 프레임당 비용을 SRT3D 해상도에만 비례하게 유지한다.
-
----
-
-## PC 서버 실행
-
-서버 파일 4개는 이 저장소의 `server/` 에 있다.
-아래 절차는 2026-09-18 각티슈 데모를 실제로 돌린 방식이다.
-
-서버는 **3개 프로세스**로 나뉜다. 등록(초기 pose 추정) 한 번에 셋이 모두 관여한다.
-
-| # | 프로세스 | 실행 환경 | 엔드포인트 | 역할 |
-|---|---|---|---|---|
-| 1 | `init_server.py` | Windows | HTTP `:8002` | **클라이언트 진입점.** `/init`, `/init_box` 를 받아 SAM3 → FoundationPose 순으로 중계하고 pose 를 회신 |
-| 2 | `sam3_server.py` | WSL2 (conda) | ZMQ `tcp://*:5556` | 텍스트/박스 프롬프트 세그멘테이션 → mask 반환 |
-| 3 | `fp_server_gxr.py` | WSL2 → Docker | HTTP `:8000` | FoundationPose 초기 pose 추정 (`/register`, `/register_with_box`) |
-
-`init_server.py` 의 Windows 쪽 conda 환경(예: `my_base`) 패키지 목록은
-`server/requirements.txt` 에 있다.
-`sam3_server.py`/`fp_server_gxr.py` 의 의존성은 각 upstream 저장소(SAM3, FoundationPose)
-자체 설치 절차를 따른다. FoundationPose 는 `server/patches/foundationpose.patch` 를 적용하고,
-컨테이너에 `pip install pyzmq` 가 필요하다.
-
-`init_server` 만 디바이스와 직접 통신한다. 나머지 둘은 `init_server` 가 호출한다.
-PV+depth+K 프레임은 `hl2_capture.py` 가 hl2ss 로 기기에서 가져온다
-(별도 프로세스가 아니라 `init_server.py` 가 `from hl2_capture import HL2Capture` 로 쓰는 모듈이다).
-
-환경변수: `HL2_HOST`(hl2ss 기기 IP, 기본값이 개발 PC 환경 기준이라 **반드시 지정**), `FP_URL`, `SAM3_ADDR`,
-`OBJ_TEXT`, `INIT_PORT`.
-
-### 외부 의존성
-
-| 프로젝트 | URL | 실행 방식 |
-|---|---|---|
-| **FoundationPose** | <https://github.com/NVlabs/FoundationPose> | **Docker 기반.** WSL2 에서 컨테이너로 실행 |
-| **SAM3** | <https://github.com/facebookresearch/sam3> | **WSL2 conda 환경에서 직접 실행.** Docker 불필요 |
-
-설치·모델 가중치 준비는 각 upstream 문서를 따를 것. 여기서는 다루지 않는다.
-
-### 워크스페이스 배치
-
-서버 파일은 이 저장소의 `server/` 에서 가져와 아래처럼 놓는다.
-
-```
-<WORKSPACE>/
-├── UVR_kyb_object_tracker/            # 이 저장소 (git clone)
-│   ├── client/                        # Unity 프로젝트
-│   ├── server/                        # init_server.py, hl2_capture.py 는 이 폴더에서 그대로 실행
-│   └── mesh/tissue_box/textured_meshes/
-├── hl2ss/                             # git clone jdibenes/hl2ss (viewer/ 를 HL2SS_VIEWER 로 지정)
-├── FoundationPose/                    # git clone NVlabs/FoundationPose (+ server/patches/foundationpose.patch)
-│   ├── my_data/tissue_box/textured_meshes/   # 이 저장소 mesh/tissue_box/textured_meshes/ 를 복사
-│   └── fp_server_gxr.py               # server/ 에서 복사. upstream 에 없음
-└── sam3/                              # git clone facebookresearch/sam3
-    └── sam3_server.py                 # server/ 에서 복사. upstream 에 없음
-```
-
-**`fp_server_gxr.py` 와 `sam3_server.py` 는 각 upstream 저장소의 루트에 놓인다.**
-그래야 해당 프로젝트의 모듈을 import 할 수 있고, `--mesh` 같은 상대경로 인자가 성립한다.
-upstream 커밋은 `server/config/dependencies.lock.yaml` 에 고정돼 있다.
-
-### 3개 프로세스 전체 실행 순서 (실측, 2026-09-18)
-
-터미널 3개(Windows PowerShell 1개 + WSL 2개, 그중 하나는 docker exec)를 열어서
-각각 계속 띄워둔다. `init_server` → `sam3_server` → `fp_server_gxr` 순서로 켜는 게
-안전하다(역순으로 꺼져 있어도 대부분 문제는 없지만, 켤 때는 이 순서 권장).
-
-**1) `init_server.py` (Windows, conda 환경 예: `my_base`)**
+- `server/sam3_server.py` → sam3 루트에 복사
+- `server/fp_server_gxr.py` → FoundationPose 루트에 복사 (patch 적용, 컨테이너에 `pip install pyzmq`)
+- `mesh/tissue_box/textured_meshes/` → `FoundationPose/my_data/tissue_box/textured_meshes/` 로 복사
 
 ```powershell
+# 윈도우
 conda activate my_base
-$env:HL2SS_VIEWER = "<WORKSPACE>\hl2ss\viewer"
+$env:HL2SS_VIEWER = "<hl2ss 경로>\viewer"
 $env:HL2_HOST = "<HoloLens IP>"
-$env:OBJ_TEXT = "tissue box"                              # 대상 물체 바뀌면 이것도 바꿀 것 (기본값 "book")
-cd <WORKSPACE>\UVR_kyb_object_tracker\server
+$env:OBJ_TEXT = "tissue box"
+cd server
 python init_server.py
 ```
 
-- `HL2SS_VIEWER`: `hl2_capture.py`가 `hl2ss` 모듈을 기본으로 상대경로(`../hl2ss/viewer`)에서 찾는데,
-  위 배치에서는 그 가정이 맞지 않으므로(`ModuleNotFoundError: No module named 'hl2ss'`) 절대경로로 지정한다.
-- `HL2_HOST`: HoloLens 의 IP. 지정하지 않으면 개발 PC 환경의 기본값을 쓰므로 다른 환경에서는 반드시 지정한다.
-- `OBJ_TEXT`: 박스 기반 등록(`CenterBox`, 클라이언트 기본 모드)에서도 서버가 SAM3에
-  텍스트 힌트를 같이 보낸다(§ 위 표 참고). 기본값이 `"book"`이라 다른 물체로 바꾸면
-  이것도 맞춰야 세그멘테이션 품질이 유지된다(박스만 줬을 때 채움률 27% vs 텍스트 병행 88%,
-  실측 근거는 `init_server.py` 코드 주석).
-- 의존 패키지 목록: `server/requirements.txt`.
-
-**2) `sam3_server.py` (WSL2, conda 환경 예: `sam3`)**
-
 ```bash
-source ~/miniconda3/etc/profile.d/conda.sh   # conda init 안 해놨으면 매번 필요
+# WSL
 conda activate sam3
-cd <WORKSPACE-mount>/sam3          # sam3_server.py 를 복사해 둔 SAM3 루트
+cd <sam3 경로>
 python sam3_server.py
 ```
 
-- SAM3.1 체크포인트(`sam3.1_multiplex.pt`, gated Hugging Face 배포본)가 로컬에 있어야 한다.
-  기본 탐색 경로는 `sam3_server.py`의 `SAM3_CHECKPOINT` 환경변수 기본값을 참고
-  (없으면 `hf auth login` 후 `hf download facebook/sam3.1`로 받아서 그 경로에 배치/심링크).
-
-**3) `fp_server_gxr.py` (WSL2 → Docker)**
-
 ```bash
-docker ps -a                        # FoundationPose 공식 절차로 만든 컨테이너 id/이름 확인
+# WSL → docker
 docker start <container>
 docker exec -it <container> bash
-
-# 컨테이너 안 (최초 1회 pip install pyzmq):
-cd /mnt/<WORKSPACE-mount>/FoundationPose   # fp_server_gxr.py 를 복사해 둔 FoundationPose 루트
+cd <FoundationPose 경로>
 python fp_server_gxr.py --mesh my_data/tissue_box/textured_meshes/tissue_box_hl2c.obj
 ```
 
-- `fp_server_gxr listening on http://0.0.0.0:8000` 뜨면 정상.
-- WSL의 `GALLIUM_DRIVER=d3d12`/conda Mesa 관련 문제는 `fp_server_gxr.py` 자체 실행에는
-  영향 없음(GPU 렌더링을 쓰는 건 `gen_meta.py` 오프라인 생성 단계뿐). 별개 이슈이니
-  pysrt3d 저장소의 `KNOWN_ISSUE_gen_meta.md` 참고.
+## 클라이언트 빌드
 
-**확인**: 셋 다 뜨면 `init_server` 창에 `[init_server] GET /init ... on 0.0.0.0:8002`,
-`sam3_server` 창에 ZMQ bind 로그, `fp_server_gxr` 창에 위 listening 로그가 보여야 한다.
+서버 PC 주소가 export 할 때 앱에 들어간다.
 
-`--mesh` 가 상대경로이므로 `fp_server_gxr.py` 는 FoundationPose 루트에서, `sam3_server.py` 는
-SAM3 루트에서 실행한다(2026-09-18 실행 그대로).
-
-### mesh 배치 — 클라이언트와 같은 물체여야 한다
-
-**mesh 와 텍스처는 대상 물체에 따라 달라진다.**
-클라이언트(SRT3D)용 형상은 `client/Assets/StreamingAssets/srt3d/` 에,
-FoundationPose 용 텍스처 mesh 는 현재 물체(각티슈)만 `mesh/tissue_box/textured_meshes/` 에 있다.
-`tissue_box_hl2c.obj` + `.mtl` + `atlas.png` + `.obj.meta` 를
-`<FP>/my_data/tissue_box/textured_meshes/` 에 그대로 복사하면 된다.
-
-자신의 대상 물체를 쓰려면 스캔해서 mesh 를 만들고 `.meta` 를 재생성해야 한다 —
-절차는 [`native/srt3d_uwp/README.md`](client/native/srt3d_uwp/README.md) §5 참조.
-
-#### 서버와 클라이언트는 같은 mesh 를 써야 한다
-
-FoundationPose 는 `--mesh` 로 obj 를 받는다. 이 mesh 와 클라이언트의
-`tissue_box_hl2c.obj` 가 **같은 물체가 아니면** 서버가 준 초기 pose 가 디바이스의 추적 모델과
-맞지 않아 **추적이 어긋난다.**
-
-각티슈는 클라이언트 obj(꼭짓점 8개)와 서버 obj(텍스처용 꼭짓점 24개)의 파일은 다르지만
-크기·원점이 같고 `.meta` 는 바이트 동일하다.
-이전 물체인 책(`joke_book`)은 두 obj 가 **바이트 동일**하므로, 클라이언트 자산을 그대로 복사하면 된다:
-
-```
-Assets/StreamingAssets/srt3d/joke_book_hl2c.obj             →  <FP>/my_data/<object>/textured_meshes/joke_book_hl2c.obj
-Assets/StreamingAssets/srt3d/joke_book_hl2c.obj.meta.bytes  →  <FP>/my_data/<object>/textured_meshes/joke_book_hl2c.obj.meta
-                                              ^^^^^^
-                                       복사할 때 .bytes 를 뗄 것
+```powershell
+# VS Developer PowerShell
+$env:WISEUI_INIT_SERVER_URL = "http://<서버 PC IP>:8002"
+cd client
+& "<Unity 설치 경로>\Editor\Unity.exe" -batchmode -quit -projectPath . -executeMethod BuildScript.BuildUWP -logFile Build/export.log
+MSBuild.exe Build/hololens2_wiseui.sln -restore /p:Configuration=Release /p:Platform=ARM64 /p:UapAppxPackageBuildMode=SideloadOnly /p:AppxBundle=Never /p:AppxPackageSigningEnabled=true
 ```
 
-`.bytes` 접미사는 Unity 가 `.meta` 를 가로채는 것을 피하려는 클라이언트 쪽 관례다.
-서버(FoundationPose)에는 그런 제약이 없으므로 `.meta` 로 두어야 한다.
+에디터 메뉴(`Build > Export UWP (ARM64)`)로 export 할 때는 `client/Assets/StreamingAssets/wiseui.runtime.json` 에
+`{"initServerUrl":"http://<서버 PC IP>:8002"}` 를 넣어두면 된다.
 
-같은 파일을 두 번 커밋할 이유가 없어 서버용 사본은 따로 두지 않았다.
+설치는 Device Portal(`http://<HoloLens IP>`) → Apps 에서 `Build/AppPackages/` 아래 `.msix` 설치.
 
-#### 텍스처가 없으면 FoundationPose 의 회전 판별이 무너진다
+## 사용
 
-`docs/SRT3D_INTERFACE.md` §9.4 가 기록한다 — `trimesh` 가 `map_Kd` PNG 를 2×2 더미로
-로드하자 **FP render-compare 가 균일색으로 렌더되어 회전 판별이 0** 이 됐고,
-`fp_server_gxr.py` 가 실제 PNG 를 `material.image` 에 직접 붙여 우회했다.
+1. 서버 3개를 켠다. 기기의 standalone hl2ss 앱은 꺼둔다 (카메라 충돌).
+2. 앱 실행 → 화면 가운데 박스에 물체를 맞추고 핀치.
+3. 서버에서 초기 pose 를 받으면 기기에서 추적 시작.
 
-즉 FoundationPose 는 **표지 무늬로 자세를 판별한다.** 납작한 물체일수록 텍스처 없이는
-앞뒤·상하가 구분되지 않는다. `--mesh` 대상 obj 옆에 `.mtl` 과 텍스처 이미지를 함께 두어야 한다.
+## 물체 바꾸기
 
-> 반면 **클라이언트(SRT3D)는 텍스처가 필요 없다.** 실루엣 기반이라 mesh 를
-> solid opaque 로 렌더한다. `client/` 에 `.mtl`/`.png` 없이 `.obj` 만 있는 이유다.
+아래 세 곳을 같이 바꾼다.
 
-> ⚠️ 예시 물체의 mesh 는 **bbox 중심으로 재정렬된 판본**이다. 원점이 중심에서 벗어난 mesh 를
-> 쓰면 `max_body_diameter` 가 부풀어 템플릿에 물체가 작게 렌더되고, 그 결과 SRT3D 가
-> tilt 를 구분하지 못한 채 **틀린 자세에 conf 1.00** 을 낸다 (`docs/SRT3D_INTERFACE.md` §9.1).
-> 새 mesh 를 만들 때도 원점을 bbox 중심에 맞출 것. `.meta` 헤더의 `max_body_diameter` 가
-> bbox 대각과 비슷하면 정상이고, 2배로 나오면 원점 오프셋이 남아 있다는 신호다.
+- 클라이언트: `client/Assets/StreamingAssets/srt3d/` 에 `<이름>.obj` + `<이름>.obj.meta.bytes`, `Srt3dTracker.cs` 의 파일명 `tissue_box_hl2c` (3곳)
+- 서버 `OBJ_TEXT`
+- `fp_server_gxr.py --mesh` (텍스처 있는 메쉬. 텍스처가 없으면 FoundationPose가 회전을 구분 못 함)
 
-### 기동 순서
-
-```
-init_server (8002)  →  sam3_server (5556)  →  fp_server (8000)  →  HoloLens 앱
-```
-
-역순으로 켜도 무방하지만, **셋이 모두 떠 있어야 등록이 성공한다.**
-디바이스 앱을 켜기 전에 **standalone hl2ss 앱은 종료**해야 한다 — PV 카메라를 배타 점유하므로
-앱과 충돌한다.
-
-각 서버의 기동 성공 신호는 위 「확인」 문단의 로그 문구다. 최소 확인은 세 포트가 LISTEN 상태인지 보는 것이다.
-
----
-
-## 알려진 이슈 / TODO
-
-- **Latency** — PhotoCapture(정지사진 API)를 루프로 도는 구조라 프레임당 지연이 남을 수 있음.
-  해상도로 안 풀리면 **MediaFrameReader(비디오 프레임 소스)** 로 전환 필요(설계 변경).
-- **Depth 없음** — SRT3D가 RGB-only라 원근/스케일을 실루엣으로만 추정. 해상도가 낮으면 취약.
-- **텍스처 렌더** — 현재 mesh 를 solid opaque로 렌더. 실제 표지 텍스처는 OBJ+MTL+UV 로딩 추가 필요.
-- ~~서버 IP 하드코딩~~ → `_serverBaseUrl` 로 Inspector 노출 완료.
-  대상 물체 파일명(`tissue_box_hl2c`)은 `Srt3dTracker.cs` 에 하드코딩(3곳) — 물체를 바꾸면 이 3곳과
-  서버의 `OBJ_TEXT`, `--mesh` 를 함께 바꿔야 한다. 설정화 필요.
-
----
-
-## 출처 및 수정 내역
-
-이 프로젝트가 기반으로 삼은 외부 작업:
-
-- **SRT3D** — Stoiber et al., Sparse Region-based 3D Object Tracking
-- **FoundationPose** — NVIDIA
-- **hl2ss** — HoloLens 2 sensor streaming
-- **MRTK** — Mixed Reality Toolkit (입력/핸드 트래킹)
-
-### `native/srt3d_uwp/srt3d/` 의 파생 관계
-
-```
-Upstream:     DLR-RM/3DObjectTracking @ 11ae750
-Intermediate: pysrt3d (fork point not recorded)
-```
-
-`native/srt3d_uwp/srt3d/` 는 **pysrt3d 에서 파생된 수정 스냅샷**이며 stock SRT3D 가 아니다.
-patch series 가 아니라 **전체 스냅샷**으로 포함했는데, 이는 **pysrt3d 포크 시점이 기록되지
-않아 patch 를 뜰 기준 커밋을 특정할 수 없기 때문**이다.
-
-> 위 `11ae750` 은 **DLR-RM/3DObjectTracking 의 커밋**이다. pysrt3d 의 커밋이 아니다.
-
-수정 항목별 상세(무엇을/왜/어느 파일·함수)는
-[`native/srt3d_uwp/MODIFICATIONS.md`](client/native/srt3d_uwp/MODIFICATIONS.md) 참고.
-
----
+메쉬 원점은 bbox 중심에 맞춘다. SRT3D `.meta` 생성은 `client/native/srt3d_uwp/README.md` 5절.
+인터페이스와 좌표 규약은 `client/docs/SRT3D_INTERFACE.md`.
 
 ## 라이선스
 
-**`client/` 에서 이 프로젝트가 직접 작성한 코드는 MIT** 다 — [`client/LICENSE`](client/LICENSE).
-`server/` 는 FoundationPose·SAM3·hl2ss 위에서 돌며, 각 upstream 의 라이선스를 따른다.
-
-> ### ⚠️ 다만 저장소 전체를 "MIT" 로 표기할 수 없다
->
-> 번들된 서드파티 중 일부가 MIT 보다 강한 제약을 부과한다. 특히:
->
-> **`hl2ss` 는 BSD 3-Clause 에 Commons Clause 조건이 붙어 있다.**
-> 이 조항은 소프트웨어의 **판매**, 그리고 그 기능에 가치가 실질적으로 의존하는
-> 제품·서비스의 유상 제공(유상 호스팅·컨설팅·지원 포함)을 금지한다.
-> 저장소가 `hl2ss.dll` 과 `Assets/Scripts/hl2ss/hl2ss.cs` 를 재배포하므로
-> **배포물 전체가 이 제약을 승계한다 — 상업적으로 판매할 수 없다.**
->
-> Commons Clause 는 OSI 승인 오픈소스 조건이 **아니다.**
-
-그 밖에 유의할 항목:
-
-| 구성요소 | 라이선스 | 유의점 |
-|---|---|---|
-| hl2ss | BSD 3-Clause + **Commons Clause** | 판매 금지. 인용 요청 (arXiv:2211.02648) |
-| OpenCV 4.11.0 | Apache 2.0 | `srt3d_uwp.dll` 에 정적 링크됨 |
-| zlib | zlib License | OpenCV 경유로 정적 링크됨 |
-| Eigen 3.4.0 | MPL 2.0 | `EIGEN_MPL2_ONLY` 로 LGPL 미접촉 확인 |
-| TextMesh Pro | Unity Companion License | 범용 오픈소스 아님. Unity 밖 재사용 불가 |
-| ~~EmojiOne~~ | — | 라이선스 조건 불명 → **저장소에서 삭제됨** |
-| MS MR SDK DLL 2개 | 독점 EULA | **재배포 불가 — 저장소 미포함** |
-
-전체 목록·저작권 고지·라이선스 전문은
-**[`THIRD_PARTY_NOTICES.md`](client/THIRD_PARTY_NOTICES.md)** 참조.
+- client 직접 작성 코드는 MIT (`client/LICENSE`). 서드파티 목록은 `client/THIRD_PARTY_NOTICES.md`
+- hl2ss 가 Commons Clause 라 상업 판매 불가
+- Microsoft MR SDK DLL 2개는 재배포 불가라 뺐다 (빌드에는 필요 없음)
