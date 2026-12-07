@@ -1,0 +1,31 @@
+# tissue_box.obj
+# Cuboid GT model for 각티슈 tracking object
+# Real-world dims: width(x)=23.5cm depth(z)=11.5cm height(y)=12cm
+# Units: meters (SRT3D geometry_unit_in_meter = 1.0 assumption)
+# Origin: bounding-box center (required by SRT3D max_body_diameter convention)
+v -0.117500 -0.060000 -0.057500
+v -0.117500 -0.060000 0.057500
+v -0.117500 0.060000 -0.057500
+v -0.117500 0.060000 0.057500
+v 0.117500 -0.060000 -0.057500
+v 0.117500 -0.060000 0.057500
+v 0.117500 0.060000 -0.057500
+v 0.117500 0.060000 0.057500
+# Left (x=-x, normal -x)
+f 1 2 4
+f 1 4 3
+# Right (x=+x, normal +x)
+f 5 7 8
+f 5 8 6
+# Bottom (y=-y, normal -y)
+f 1 5 6
+f 1 6 2
+# Top (y=+y, normal +y)
+f 3 4 8
+f 3 8 7
+# Back (z=-z, normal -z)
+f 1 3 7
+f 1 7 5
+# Front (z=+z, normal +z)
+f 2 6 8
+f 2 8 4
