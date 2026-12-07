@@ -72,7 +72,8 @@ MSBuild.exe Build/hololens2_wiseui.sln -restore /p:Configuration=Release /p:Plat
 
 ## 사용
 
-1. 서버 3개를 켠다. 기기의 standalone hl2ss 앱은 꺼둔다 (카메라 충돌).
+1. 위 「서버 실행」의 `init_server.py`, `sam3_server.py`, `fp_server_gxr.py` 를 모두 켜 둔다.
+   HoloLens 에 따로 설치한 hl2ss 앱이 켜져 있으면 끈다 (이 앱과 카메라를 같이 쓸 수 없음).
 2. 앱 실행 → 화면 가운데 박스에 물체를 맞추고 핀치.
 3. 서버에서 초기 pose 를 받으면 기기에서 추적 시작.
 
