@@ -43,33 +43,10 @@ MSBuild.exe Build/hololens2_wiseui.sln -restore /p:Configuration=Release /p:Plat
 
 ## 사용
 
-1. init_server, sam3_server, fp_server_gxr 세 개 실행 (터미널 3개)
-
-   ```powershell
-   # init_server (윈도우)
-   conda activate my_base
-   $env:HL2SS_VIEWER = "<hl2ss 경로>\viewer"
-   $env:HL2_HOST = "<HoloLens IP>"
-   $env:OBJ_TEXT = "tissue box"
-   cd server
-   python init_server.py
-   ```
-
-   ```bash
-   # sam3_server (WSL)
-   source ~/miniconda3/etc/profile.d/conda.sh
-   conda activate sam3
-   cd <sam3 경로>
-   python sam3_server.py
-   ```
-
-   ```bash
-   # fp_server_gxr (WSL → docker)
-   docker start <container>
-   docker exec -it <container> bash
-   cd <FoundationPose 경로>
-   python fp_server_gxr.py --mesh my_data/tissue_box/textured_meshes/tissue_box_hl2c.obj
-   ```
+1. 서버 3개 실행 (터미널 3개)
+   - init_server (윈도우, `server/`) : `HL2_HOST`(HoloLens IP), `HL2SS_VIEWER`(hl2ss\viewer 경로), `OBJ_TEXT="tissue box"` 환경변수 설정 후 `python init_server.py`
+   - sam3_server (WSL, sam3 루트) : `python sam3_server.py`
+   - fp_server_gxr (FoundationPose 컨테이너, FoundationPose 루트) : `python fp_server_gxr.py --mesh my_data/tissue_box/textured_meshes/tissue_box_hl2c.obj`
 
 2. HoloLens 에서 hololens2_wiseui 앱 실행 → 가운데 박스에 물체 맞추고 핀치
 3. 초기 pose 받으면 추적 시작
